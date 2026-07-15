@@ -1,5 +1,5 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
@@ -111,12 +111,30 @@ def predict(data: WeatherInput):
 
 
 @app.get('/weather/forecast', tags=['Weather Proxy'])
-async def weather_forecast(q: str = Query(...)):
+async def weather_forecast(request: Request, q: str = Query(None)):
     if not WEATHER_API_KEY:
         raise HTTPException(status_code=500, detail='Weather API key not configured.')
 
-    # Cache weather data for 5 minutes — prevents duplicate calls when user
-    # searches the same city quickly (unit toggle, back navigation, etc.)
+    # If q is not provided, try to resolve via IP
+    if not q:
+        # Check standard proxy headers first
+        client_ip = request.headers.get('x-forwarded-for')
+        if client_ip:
+            client_ip = client_ip.split(',')[0].strip()
+        else:
+            client_ip = request.client.host if request.client else None
+            
+        # Fallback to auto:ip if we can't reliably determine local IP, 
+        # though auto:ip works beautifully in WeatherAPI.
+        # Localhost (127.0.0.1) often fails with WeatherAPI, so we default to 'auto:ip' 
+        # to let WeatherAPI use its own IP detection if we pass auto:ip.
+        # However, passing the actual IP (if public) is better.
+        if not client_ip or client_ip in ('127.0.0.1', '::1', 'localhost'):
+            q = 'auto:ip'
+        else:
+            q = client_ip
+
+    # Cache weather data for 5 minutes
     cache_key = f'forecast:{q.strip().lower()}'
     cached = _cache_get(cache_key, ttl=300)
     if cached:
@@ -126,7 +144,7 @@ async def weather_forecast(q: str = Query(...)):
     try:
         response = await app.state.http.get(
             f'{WEATHER_BASE_URL}/forecast.json',
-            params={'key': WEATHER_API_KEY, 'q': q, 'days': 3, 'aqi': 'yes'},
+            params={'key': WEATHER_API_KEY, 'q': q, 'days': 3, 'aqi': 'yes', 'alerts': 'yes'},
         )
         if response.status_code != 200:
             raise HTTPException(
